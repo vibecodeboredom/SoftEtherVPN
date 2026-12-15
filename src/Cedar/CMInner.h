@@ -21,6 +21,7 @@
 typedef struct LVB LVB;
 
 void CmVoice(char *name);
+void CmVpnGateDlg(HWND hParent);
 
 typedef struct CM_UAC_HELPER
 {

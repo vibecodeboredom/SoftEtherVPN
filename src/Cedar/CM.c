@@ -287,6 +287,10 @@ void CmEasyDlgOnCommand(HWND hWnd, CM_EASY_DLG *d, WPARAM wParam, LPARAM lParam)
 
 	switch (wParam)
 	{
+	case B_VGC:
+		CmVpnGateDlg(hWnd);
+		return;
+
 	case B_MODE:
 		Command(hWnd, CMD_CM_SETTING);
 		return;
@@ -569,7 +573,7 @@ void CmEasyDlgInit(HWND hWnd, CM_EASY_DLG *d)
 	SetFont(hWnd, IDCANCEL, hFontOther);
 	SetFont(hWnd, B_VGC, hFontOther);
 
-	SetShow(hWnd, B_VGC, cm->Client->IsVgcSupported);
+	SetShow(hWnd, B_VGC, true);
 
 	CmEasyDlgRefresh(hWnd, d);
 
@@ -5413,6 +5417,11 @@ void CmMainWindowOnCommandEx(HWND hWnd, WPARAM wParam, LPARAM lParam, bool easy)
 			CmRefresh(hWnd);
 		}
 		break;
+	case CMD_VGC_CONNECT:
+		// VPN Gate public relay server list (built-in, with connection test)
+		CmVpnGateDlg(hWnd);
+		break;
+
 	case CMD_REFRESH:
 		if (easy == false)
 		{
@@ -10607,16 +10616,8 @@ void CmRefreshAccountListEx2(HWND hWnd, bool easy, bool style_changed)
 			// Creating a new connection
 			LvInsertAdd(b, ICO_NEW, NULL, 4, _UU("CM_NEW_ICON"), L"", L"", L"");
 
-			if (cm->Client->IsVgcSupported)
-			{
-				// VPN Gate
-				LvInsertAdd(b, ICO_RESEARCH, NULL, 4, _UU("CM_VGC_ICON"), L"", L"", L"");
-			}
-			else if (cm->Client->ShowVgcLink)
-			{
-				// VPN Gate Link
-				LvInsertAdd(b, ICO_INTERNET, NULL, 4, _UU("CM_VGC_LINK"), L"", L"", L"");
-			}
+			// VPN Gate (built-in server list with connection test)
+			LvInsertAdd(b, ICO_RESEARCH, NULL, 4, _UU("CM_VGC_ICON"), L"", L"", L"");
 		}
 
 		for (i = 0;i < a.NumItem;i++)
@@ -12661,6 +12662,857 @@ void *CmUpdateJumpList(UINT start_id)
 }
 
 
+
+
+// ---------------------------------------------------------------------------
+// VPN Gate public relay server list with connection test (fork addition)
+//
+// The official VPN Gate Client Plugin is closed source and is not part of
+// this repository, so this dialog re-implements the essential part inside
+// the Client Manager: fetch the public relay list from www.vpngate.net,
+// show it, connection-test every server (TCP connect to port 443, the
+// SoftEther SSL-VPN port), and connect to a chosen server by creating a
+// normal connection account (user name / password "vpn", hub "VPNGATE").
+// ---------------------------------------------------------------------------
+
+#define CM_VG_WM_FETCH_DONE		(WM_APP + 101)
+#define CM_VG_WM_TEST_RESULT	(WM_APP + 102)
+#define CM_VG_WM_TEST_DONE		(WM_APP + 103)
+#define CM_VG_ID_LIST			1001
+#define CM_VG_ID_REFRESH		1002
+#define CM_VG_ID_TESTALL		1003
+#define CM_VG_ID_CONNECT		1004
+#define CM_VG_ID_CLOSE			1005
+#define CM_VG_ID_STATUS			1006
+#define CM_VG_TEST_WORKERS		50
+#define CM_VG_TEST_TIMEOUT		3000
+
+typedef struct CM_VG_SERVER
+{
+	char HostName[MAX_HOST_NAME_LEN + 1];
+	char IP[64];
+	char Country[64];
+	char CountryShort[8];
+	UINT Score;
+	UINT Ping;
+	UINT SpeedMbps;
+	UINT Sessions;
+	int TestMs;					// -2: untested, -1: dead, >= 0: connect time in ms
+} CM_VG_SERVER;
+
+typedef struct CM_VG
+{
+	HWND hWnd;
+	HWND hParent;
+	HWND hList;
+	HWND hStatus;
+	HWND hBtnRefresh;
+	HWND hBtnTestAll;
+	HWND hBtnConnect;
+	CM_VG_SERVER *Servers;
+	UINT NumServers;
+	volatile bool Halt;
+	volatile bool Fetching;
+	volatile bool Testing;
+	volatile LONG NextTestIndex;
+	volatile LONG NumTested;
+	volatile LONG NumAlive;
+	THREAD *FetchThread;
+	THREAD *TestThread;
+	int SortColumn;
+	bool SortDescending;
+} CM_VG;
+
+static CM_VG *cm_vg_current = NULL;
+
+// Split one CSV line into fields (no quoted-field support; the first eight
+// fields of the VPN Gate API response never contain commas)
+static UINT CmVgSplitCsv(char *line, char **fields, UINT max_fields)
+{
+	UINT num = 0;
+	char *p = line;
+	// Validate arguments
+	if (line == NULL || fields == NULL || max_fields == 0)
+	{
+		return 0;
+	}
+
+	while (num < max_fields)
+	{
+		char *comma;
+		fields[num++] = p;
+		comma = strchr(p, ',');
+		if (comma == NULL)
+		{
+			break;
+		}
+		*comma = 0;
+		p = comma + 1;
+	}
+
+	return num;
+}
+
+// Parse the VPN Gate API response body into a server array
+static UINT CmVgParseList(char *body, CM_VG_SERVER **out_servers)
+{
+	UINT capacity = 256;
+	UINT num = 0;
+	CM_VG_SERVER *servers;
+	char *p;
+	// Validate arguments
+	if (body == NULL || out_servers == NULL)
+	{
+		return 0;
+	}
+
+	servers = ZeroMalloc(sizeof(CM_VG_SERVER) * capacity);
+	p = body;
+
+	while (*p != 0)
+	{
+		char *line_end = strchr(p, '\n');
+		char *line = p;
+		if (line_end != NULL)
+		{
+			*line_end = 0;
+			p = line_end + 1;
+		}
+		else
+		{
+			p += StrLen(p);
+		}
+
+		// Trim trailing CR
+		if (StrLen(line) >= 1 && line[StrLen(line) - 1] == '\r')
+		{
+			line[StrLen(line) - 1] = 0;
+		}
+
+		if (line[0] == 0 || line[0] == '*' || line[0] == '#')
+		{
+			continue;
+		}
+
+		{
+			char *fields[8];
+			UINT n = CmVgSplitCsv(line, fields, 8);
+			CM_VG_SERVER *s;
+			if (n < 8)
+			{
+				continue;
+			}
+			if (num >= capacity)
+			{
+				capacity *= 2;
+				servers = ReAlloc(servers, sizeof(CM_VG_SERVER) * capacity);
+			}
+			s = &servers[num];
+			Zero(s, sizeof(CM_VG_SERVER));
+			StrCpy(s->HostName, sizeof(s->HostName), fields[0]);
+			StrCpy(s->IP, sizeof(s->IP), fields[1]);
+			s->Score = ToInt(fields[2]);
+			s->Ping = ToInt(fields[3]);
+			s->SpeedMbps = (UINT)(ToInt64(fields[4]) / 1000000);
+			StrCpy(s->Country, sizeof(s->Country), fields[5]);
+			StrCpy(s->CountryShort, sizeof(s->CountryShort), fields[6]);
+			s->Sessions = ToInt(fields[7]);
+			s->TestMs = -2;
+			num++;
+		}
+	}
+
+	*out_servers = servers;
+	return num;
+}
+
+// Fetch the server list over HTTPS (worker thread)
+static void CmVgFetchThread(THREAD *thread, void *param)
+{
+	CM_VG *vg = (CM_VG *)param;
+	SOCK *sock;
+	BUF *buf = NULL;
+	CM_VG_SERVER *servers = NULL;
+	UINT num = 0;
+	// Validate arguments
+	if (vg == NULL)
+	{
+		return;
+	}
+
+	WaitThreadInit(thread);
+
+	sock = ConnectEx("www.vpngate.net", 443, 15000);
+	if (sock != NULL)
+	{
+		if (StartSSLEx(sock, NULL, NULL, 15000, "www.vpngate.net"))
+		{
+			char *request =
+				"GET /api/iphone/ HTTP/1.1\r\n"
+				"Host: www.vpngate.net\r\n"
+				"User-Agent: SoftEther VPN Client Manager (VPN Gate list)\r\n"
+				"Connection: close\r\n"
+				"\r\n";
+			if (Send(sock, request, StrLen(request), true) == StrLen(request))
+			{
+				buf = NewBuf();
+				while (vg->Halt == false)
+				{
+					UCHAR tmp[8192];
+					UINT r = Recv(sock, tmp, sizeof(tmp), true);
+					if (r == 0)
+					{
+						break;
+					}
+					WriteBuf(buf, tmp, r);
+					if (buf->Size > 16 * 1024 * 1024)
+					{
+						break;
+					}
+				}
+			}
+		}
+		Disconnect(sock);
+	}
+
+	if (buf != NULL && buf->Size >= 1)
+	{
+		char *body;
+		WriteBuf(buf, "", 1);
+		body = strstr((char *)buf->Buf, "\r\n\r\n");
+		if (body != NULL)
+		{
+			body += 4;
+			num = CmVgParseList(body, &servers);
+		}
+		FreeBuf(buf);
+	}
+
+	vg->Fetching = false;
+	if (vg->Halt == false)
+	{
+		PostMessage(vg->hWnd, CM_VG_WM_FETCH_DONE, (WPARAM)num, (LPARAM)servers);
+	}
+	else
+	{
+		Free(servers);
+	}
+}
+
+// One connection-test worker: grab server indexes until none are left
+static void CmVgTestWorkerThread(THREAD *thread, void *param)
+{
+	CM_VG *vg = (CM_VG *)param;
+	// Validate arguments
+	if (vg == NULL)
+	{
+		return;
+	}
+
+	WaitThreadInit(thread);
+
+	while (vg->Halt == false)
+	{
+		LONG index = InterlockedIncrement(&vg->NextTestIndex) - 1;
+		CM_VG_SERVER *s;
+		UINT64 start;
+		SOCK *sock;
+		if (index < 0 || (UINT)index >= vg->NumServers)
+		{
+			break;
+		}
+
+		s = &vg->Servers[index];
+		start = Tick64();
+		sock = ConnectEx(s->IP, 443, CM_VG_TEST_TIMEOUT);
+		if (sock != NULL)
+		{
+			s->TestMs = (int)(Tick64() - start);
+			Disconnect(sock);
+			InterlockedIncrement(&vg->NumAlive);
+		}
+		else
+		{
+			s->TestMs = -1;
+		}
+		InterlockedIncrement(&vg->NumTested);
+
+		if (vg->Halt == false)
+		{
+			PostMessage(vg->hWnd, CM_VG_WM_TEST_RESULT, (WPARAM)index, 0);
+		}
+	}
+}
+
+// Coordinator: run the workers and report completion
+static void CmVgTestThread(THREAD *thread, void *param)
+{
+	CM_VG *vg = (CM_VG *)param;
+	THREAD *workers[CM_VG_TEST_WORKERS];
+	UINT i;
+	// Validate arguments
+	if (vg == NULL)
+	{
+		return;
+	}
+
+	WaitThreadInit(thread);
+
+	vg->NextTestIndex = 0;
+	vg->NumTested = 0;
+	vg->NumAlive = 0;
+
+	for (i = 0;i < CM_VG_TEST_WORKERS;i++)
+	{
+		workers[i] = NewThread(CmVgTestWorkerThread, vg);
+	}
+	for (i = 0;i < CM_VG_TEST_WORKERS;i++)
+	{
+		WaitThread(workers[i], INFINITE);
+		ReleaseThread(workers[i]);
+	}
+
+	vg->Testing = false;
+	if (vg->Halt == false)
+	{
+		PostMessage(vg->hWnd, CM_VG_WM_TEST_DONE, 0, 0);
+	}
+}
+
+static void CmVgSetStatus(CM_VG *vg, wchar_t *str)
+{
+	if (vg != NULL && vg->hStatus != NULL && str != NULL)
+	{
+		SetWindowTextW(vg->hStatus, str);
+	}
+}
+
+static void CmVgUpdateButtons(CM_VG *vg)
+{
+	bool busy = vg->Fetching || vg->Testing;
+	EnableWindow(vg->hBtnRefresh, busy == false);
+	EnableWindow(vg->hBtnTestAll, busy == false && vg->NumServers >= 1);
+	EnableWindow(vg->hBtnConnect, vg->NumServers >= 1);
+}
+
+// (Re)fill the list view from the server array
+static void CmVgPopulateList(CM_VG *vg)
+{
+	UINT i;
+	ListView_DeleteAllItems(vg->hList);
+
+	for (i = 0;i < vg->NumServers;i++)
+	{
+		CM_VG_SERVER *s = &vg->Servers[i];
+		LVITEMW item;
+		wchar_t tmp[MAX_SIZE];
+
+		Zero(&item, sizeof(item));
+		item.mask = LVIF_TEXT | LVIF_PARAM;
+		item.iItem = (int)i;
+		item.lParam = (LPARAM)i;
+		StrToUni(tmp, sizeof(tmp), s->Country);
+		item.pszText = tmp;
+		ListView_InsertItem(vg->hList, &item);
+
+		StrToUni(tmp, sizeof(tmp), s->HostName);
+		ListView_SetItemText(vg->hList, (int)i, 1, tmp);
+		StrToUni(tmp, sizeof(tmp), s->IP);
+		ListView_SetItemText(vg->hList, (int)i, 2, tmp);
+		UniFormat(tmp, sizeof(tmp), L"%u", s->SpeedMbps);
+		ListView_SetItemText(vg->hList, (int)i, 3, tmp);
+		UniFormat(tmp, sizeof(tmp), L"%u", s->Ping);
+		ListView_SetItemText(vg->hList, (int)i, 4, tmp);
+		UniFormat(tmp, sizeof(tmp), L"%u", s->Sessions);
+		ListView_SetItemText(vg->hList, (int)i, 5, tmp);
+		UniFormat(tmp, sizeof(tmp), L"%u", s->Score);
+		ListView_SetItemText(vg->hList, (int)i, 6, tmp);
+		ListView_SetItemText(vg->hList, (int)i, 7, L"");
+	}
+}
+
+// Find the list-view row currently showing a server index
+static int CmVgFindRow(CM_VG *vg, UINT server_index)
+{
+	LVFINDINFOW find;
+	Zero(&find, sizeof(find));
+	find.flags = LVFI_PARAM;
+	find.lParam = (LPARAM)server_index;
+	return ListView_FindItem(vg->hList, -1, &find);
+}
+
+static void CmVgUpdateTestCell(CM_VG *vg, UINT server_index)
+{
+	int row = CmVgFindRow(vg, server_index);
+	wchar_t tmp[64];
+	CM_VG_SERVER *s;
+	if (row < 0 || server_index >= vg->NumServers)
+	{
+		return;
+	}
+	s = &vg->Servers[server_index];
+	if (s->TestMs >= 0)
+	{
+		UniFormat(tmp, sizeof(tmp), L"%d ms", s->TestMs);
+	}
+	else if (s->TestMs == -1)
+	{
+		UniStrCpy(tmp, sizeof(tmp), L"dead");
+	}
+	else
+	{
+		UniStrCpy(tmp, sizeof(tmp), L"");
+	}
+	ListView_SetItemText(vg->hList, row, 7, tmp);
+}
+
+static int CALLBACK CmVgSortCompare(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort)
+{
+	CM_VG *vg = cm_vg_current;
+	CM_VG_SERVER *a, *b;
+	int ret = 0;
+	if (vg == NULL || (UINT)lParam1 >= vg->NumServers || (UINT)lParam2 >= vg->NumServers)
+	{
+		return 0;
+	}
+	a = &vg->Servers[lParam1];
+	b = &vg->Servers[lParam2];
+
+	switch (vg->SortColumn)
+	{
+	case 0:
+		ret = StrCmpi(a->Country, b->Country);
+		break;
+	case 1:
+		ret = StrCmpi(a->HostName, b->HostName);
+		break;
+	case 2:
+		ret = StrCmpi(a->IP, b->IP);
+		break;
+	case 3:
+		ret = (a->SpeedMbps < b->SpeedMbps) ? -1 : (a->SpeedMbps > b->SpeedMbps) ? 1 : 0;
+		break;
+	case 4:
+		ret = (a->Ping < b->Ping) ? -1 : (a->Ping > b->Ping) ? 1 : 0;
+		break;
+	case 5:
+		ret = (a->Sessions < b->Sessions) ? -1 : (a->Sessions > b->Sessions) ? 1 : 0;
+		break;
+	case 6:
+		ret = (a->Score < b->Score) ? -1 : (a->Score > b->Score) ? 1 : 0;
+		break;
+	case 7:
+		// Alive first (by ms), then dead, then untested
+		{
+			int ka = (a->TestMs >= 0) ? a->TestMs : (a->TestMs == -1) ? 1000000 : 2000000;
+			int kb = (b->TestMs >= 0) ? b->TestMs : (b->TestMs == -1) ? 1000000 : 2000000;
+			ret = (ka < kb) ? -1 : (ka > kb) ? 1 : 0;
+		}
+		break;
+	}
+
+	return vg->SortDescending ? -ret : ret;
+}
+
+// Create a connection account for the selected server and connect
+static void CmVgConnectSelected(CM_VG *vg)
+{
+	int row;
+	LVITEMW item;
+	CM_VG_SERVER *s;
+	RPC_CLIENT_CREATE_ACCOUNT c;
+	wchar_t account_name[MAX_ACCOUNT_NAME_LEN + 1];
+	UINT i;
+	bool created = false;
+	// Validate arguments
+	if (vg == NULL)
+	{
+		return;
+	}
+
+	row = ListView_GetNextItem(vg->hList, -1, LVNI_SELECTED);
+	if (row < 0)
+	{
+		MsgBox(vg->hWnd, MB_ICONINFORMATION, L"Select a server first.");
+		return;
+	}
+
+	Zero(&item, sizeof(item));
+	item.mask = LVIF_PARAM;
+	item.iItem = row;
+	ListView_GetItem(vg->hList, &item);
+	if ((UINT)item.lParam >= vg->NumServers)
+	{
+		return;
+	}
+	s = &vg->Servers[item.lParam];
+
+	for (i = 1;i <= 100 && created == false;i++)
+	{
+		Zero(&c, sizeof(c));
+		c.ClientOption = ZeroMalloc(sizeof(CLIENT_OPTION));
+		c.ClientAuth = ZeroMalloc(sizeof(CLIENT_AUTH));
+
+		if (i == 1)
+		{
+			UniFormat(account_name, sizeof(account_name), L"VPN Gate %S %S", s->CountryShort, s->HostName);
+		}
+		else
+		{
+			UniFormat(account_name, sizeof(account_name), L"VPN Gate %S %S (%u)", s->CountryShort, s->HostName, i);
+		}
+		UniStrCpy(c.ClientOption->AccountName, sizeof(c.ClientOption->AccountName), account_name);
+		StrCpy(c.ClientOption->Hostname, sizeof(c.ClientOption->Hostname), s->IP);
+		c.ClientOption->Port = 443;
+		StrCpy(c.ClientOption->HubName, sizeof(c.ClientOption->HubName), "VPNGATE");
+		c.ClientOption->NumRetry = INFINITE;
+		c.ClientOption->RetryInterval = 15;
+		c.ClientOption->MaxConnection = 1;
+		c.ClientOption->UseEncrypt = true;
+		c.ClientOption->AdditionalConnectionInterval = 1;
+
+		c.ClientAuth->AuthType = CLIENT_AUTHTYPE_PASSWORD;
+		StrCpy(c.ClientAuth->Username, sizeof(c.ClientAuth->Username), "vpn");
+		StrCpy(c.ClientAuth->PlainPassword, sizeof(c.ClientAuth->PlainPassword), "vpn");
+		HashPassword(c.ClientAuth->HashedPassword, "vpn", "vpn");
+
+		c.CheckServerCert = false;
+		c.AddDefaultCA = false;
+		c.StartupAccount = false;
+
+		if (CcCreateAccount(cm->Client, &c) == ERR_NO_ERROR)
+		{
+			created = true;
+		}
+		CiFreeClientCreateAccount(&c);
+	}
+
+	if (created == false)
+	{
+		MsgBox(vg->hWnd, MB_ICONSTOP, L"Failed to create the connection account.");
+		return;
+	}
+
+	CmRefreshAccountList(vg->hParent);
+	PostMessage(vg->hWnd, WM_CLOSE, 0, 0);
+	CmConnect(vg->hParent, account_name);
+}
+
+static void CmVgLayout(CM_VG *vg)
+{
+	RECT rc;
+	int width, height;
+	GetClientRect(vg->hWnd, &rc);
+	width = rc.right - rc.left;
+	height = rc.bottom - rc.top;
+
+	MoveWindow(vg->hList, 8, 8, width - 16, height - 92, TRUE);
+	MoveWindow(vg->hStatus, 8, height - 76, width - 16, 20, TRUE);
+	MoveWindow(vg->hBtnRefresh, 8, height - 48, 130, 32, TRUE);
+	MoveWindow(vg->hBtnTestAll, 146, height - 48, 160, 32, TRUE);
+	MoveWindow(vg->hBtnConnect, 314, height - 48, 130, 32, TRUE);
+	MoveWindow(GetDlgItem(vg->hWnd, CM_VG_ID_CLOSE), width - 138, height - 48, 130, 32, TRUE);
+}
+
+static LRESULT CALLBACK CmVgWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	CM_VG *vg = (CM_VG *)GetWindowLongPtr(hWnd, GWLP_USERDATA);
+
+	switch (msg)
+	{
+	case WM_CREATE:
+		{
+			CREATESTRUCTW *cs = (CREATESTRUCTW *)lParam;
+			LVCOLUMNW col;
+			UINT i;
+			struct { wchar_t *title; int width; } columns[] =
+			{
+				{ L"Country", 150 },
+				{ L"Host Name", 230 },
+				{ L"IP Address", 130 },
+				{ L"Speed (Mbps)", 95 },
+				{ L"Ping (ms)", 80 },
+				{ L"Sessions", 75 },
+				{ L"Score", 90 },
+				{ L"Test (TCP 443)", 120 },
+			};
+			vg = (CM_VG *)cs->lpCreateParams;
+			SetWindowLongPtr(hWnd, GWLP_USERDATA, (LONG_PTR)vg);
+			vg->hWnd = hWnd;
+
+			vg->hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+				WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+				0, 0, 100, 100, hWnd, (HMENU)CM_VG_ID_LIST, NULL, NULL);
+			ListView_SetExtendedListViewStyle(vg->hList,
+				LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+
+			for (i = 0;i < sizeof(columns) / sizeof(columns[0]);i++)
+			{
+				Zero(&col, sizeof(col));
+				col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+				col.pszText = columns[i].title;
+				col.cx = columns[i].width;
+				col.iSubItem = (int)i;
+				ListView_InsertColumn(vg->hList, (int)i, &col);
+			}
+
+			vg->hStatus = CreateWindowExW(0, L"STATIC", L"",
+				WS_CHILD | WS_VISIBLE | SS_LEFT,
+				0, 0, 100, 20, hWnd, (HMENU)CM_VG_ID_STATUS, NULL, NULL);
+			vg->hBtnRefresh = CreateWindowExW(0, L"BUTTON", L"Refresh List",
+				WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+				0, 0, 100, 32, hWnd, (HMENU)CM_VG_ID_REFRESH, NULL, NULL);
+			vg->hBtnTestAll = CreateWindowExW(0, L"BUTTON", L"Test All Servers",
+				WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+				0, 0, 100, 32, hWnd, (HMENU)CM_VG_ID_TESTALL, NULL, NULL);
+			vg->hBtnConnect = CreateWindowExW(0, L"BUTTON", L"Connect",
+				WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+				0, 0, 100, 32, hWnd, (HMENU)CM_VG_ID_CONNECT, NULL, NULL);
+			CreateWindowExW(0, L"BUTTON", L"Close",
+				WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+				0, 0, 100, 32, hWnd, (HMENU)CM_VG_ID_CLOSE, NULL, NULL);
+
+			{
+				HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+				SendMessage(vg->hList, WM_SETFONT, (WPARAM)font, TRUE);
+				SendMessage(vg->hStatus, WM_SETFONT, (WPARAM)font, TRUE);
+				SendMessage(vg->hBtnRefresh, WM_SETFONT, (WPARAM)font, TRUE);
+				SendMessage(vg->hBtnTestAll, WM_SETFONT, (WPARAM)font, TRUE);
+				SendMessage(vg->hBtnConnect, WM_SETFONT, (WPARAM)font, TRUE);
+				SendMessage(GetDlgItem(hWnd, CM_VG_ID_CLOSE), WM_SETFONT, (WPARAM)font, TRUE);
+			}
+
+			CmVgLayout(vg);
+			CmVgSetStatus(vg, L"Fetching the VPN Gate public relay server list...");
+			vg->Fetching = true;
+			CmVgUpdateButtons(vg);
+			vg->FetchThread = NewThread(CmVgFetchThread, vg);
+		}
+		return 0;
+
+	case WM_SIZE:
+		if (vg != NULL && vg->hList != NULL)
+		{
+			CmVgLayout(vg);
+		}
+		return 0;
+
+	case WM_COMMAND:
+		if (vg == NULL)
+		{
+			break;
+		}
+		switch (LOWORD(wParam))
+		{
+		case CM_VG_ID_REFRESH:
+			if (vg->Fetching == false && vg->Testing == false)
+			{
+				if (vg->FetchThread != NULL)
+				{
+					WaitThread(vg->FetchThread, INFINITE);
+					ReleaseThread(vg->FetchThread);
+					vg->FetchThread = NULL;
+				}
+				CmVgSetStatus(vg, L"Fetching the VPN Gate public relay server list...");
+				vg->Fetching = true;
+				CmVgUpdateButtons(vg);
+				vg->FetchThread = NewThread(CmVgFetchThread, vg);
+			}
+			return 0;
+
+		case CM_VG_ID_TESTALL:
+			if (vg->Testing == false && vg->Fetching == false && vg->NumServers >= 1)
+			{
+				UINT i;
+				if (vg->TestThread != NULL)
+				{
+					WaitThread(vg->TestThread, INFINITE);
+					ReleaseThread(vg->TestThread);
+					vg->TestThread = NULL;
+				}
+				for (i = 0;i < vg->NumServers;i++)
+				{
+					vg->Servers[i].TestMs = -2;
+					CmVgUpdateTestCell(vg, i);
+				}
+				CmVgSetStatus(vg, L"Testing all servers (TCP connect to port 443)...");
+				vg->Testing = true;
+				CmVgUpdateButtons(vg);
+				vg->TestThread = NewThread(CmVgTestThread, vg);
+			}
+			return 0;
+
+		case CM_VG_ID_CONNECT:
+			CmVgConnectSelected(vg);
+			return 0;
+
+		case CM_VG_ID_CLOSE:
+			PostMessage(hWnd, WM_CLOSE, 0, 0);
+			return 0;
+		}
+		break;
+
+	case WM_NOTIFY:
+		if (vg != NULL && wParam == CM_VG_ID_LIST)
+		{
+			NMHDR *nm = (NMHDR *)lParam;
+			if (nm->code == NM_DBLCLK)
+			{
+				CmVgConnectSelected(vg);
+				return 0;
+			}
+			if (nm->code == LVN_COLUMNCLICK)
+			{
+				NMLISTVIEW *nmlv = (NMLISTVIEW *)lParam;
+				if (vg->SortColumn == nmlv->iSubItem)
+				{
+					vg->SortDescending = vg->SortDescending ? false : true;
+				}
+				else
+				{
+					vg->SortColumn = nmlv->iSubItem;
+					vg->SortDescending = false;
+				}
+				ListView_SortItems(vg->hList, CmVgSortCompare, 0);
+				return 0;
+			}
+		}
+		break;
+
+	case CM_VG_WM_FETCH_DONE:
+		if (vg != NULL)
+		{
+			wchar_t tmp[MAX_SIZE];
+			Free(vg->Servers);
+			vg->Servers = (CM_VG_SERVER *)lParam;
+			vg->NumServers = (UINT)wParam;
+			CmVgPopulateList(vg);
+			if (vg->NumServers >= 1)
+			{
+				UniFormat(tmp, sizeof(tmp),
+					L"%u servers loaded. Press \"Test All Servers\" to connection-test every one of them.",
+					vg->NumServers);
+			}
+			else
+			{
+				UniStrCpy(tmp, sizeof(tmp),
+					L"Failed to fetch the server list. Check your Internet connection and press Refresh List.");
+			}
+			CmVgSetStatus(vg, tmp);
+			CmVgUpdateButtons(vg);
+		}
+		return 0;
+
+	case CM_VG_WM_TEST_RESULT:
+		if (vg != NULL)
+		{
+			wchar_t tmp[MAX_SIZE];
+			CmVgUpdateTestCell(vg, (UINT)wParam);
+			UniFormat(tmp, sizeof(tmp), L"Testing... %u / %u done, %u alive",
+				(UINT)vg->NumTested, vg->NumServers, (UINT)vg->NumAlive);
+			CmVgSetStatus(vg, tmp);
+		}
+		return 0;
+
+	case CM_VG_WM_TEST_DONE:
+		if (vg != NULL)
+		{
+			wchar_t tmp[MAX_SIZE];
+			UniFormat(tmp, sizeof(tmp),
+				L"Test finished: %u of %u servers responded. Click the Test column header to sort fastest first.",
+				(UINT)vg->NumAlive, vg->NumServers);
+			CmVgSetStatus(vg, tmp);
+			CmVgUpdateButtons(vg);
+		}
+		return 0;
+
+	case WM_CLOSE:
+		if (vg != NULL)
+		{
+			vg->Halt = true;
+		}
+		DestroyWindow(hWnd);
+		return 0;
+
+	case WM_DESTROY:
+		PostQuitMessage(0);
+		return 0;
+	}
+
+	return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+// Open the VPN Gate server list dialog (modal)
+void CmVpnGateDlg(HWND hParent)
+{
+	static bool class_registered = false;
+	CM_VG *vg;
+	MSG msg;
+	// Validate arguments
+	if (hParent == NULL)
+	{
+		return;
+	}
+
+	if (class_registered == false)
+	{
+		WNDCLASSW wc;
+		Zero(&wc, sizeof(wc));
+		wc.lpfnWndProc = CmVgWndProc;
+		wc.hInstance = GetModuleHandle(NULL);
+		wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+		wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+		wc.lpszClassName = L"CmVpnGateDlg";
+		RegisterClassW(&wc);
+		class_registered = true;
+	}
+
+	vg = ZeroMalloc(sizeof(CM_VG));
+	vg->hParent = hParent;
+	vg->SortColumn = -1;
+	cm_vg_current = vg;
+
+	vg->hWnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"CmVpnGateDlg",
+		L"VPN Gate Public VPN Relay Servers",
+		WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_VISIBLE,
+		CW_USEDEFAULT, CW_USEDEFAULT, 1020, 640,
+		hParent, NULL, GetModuleHandle(NULL), vg);
+
+	if (vg->hWnd == NULL)
+	{
+		cm_vg_current = NULL;
+		Free(vg);
+		return;
+	}
+
+	EnableWindow(hParent, FALSE);
+	while (GetMessageW(&msg, NULL, 0, 0) > 0)
+	{
+		if (IsDialogMessageW(vg->hWnd, &msg) == false)
+		{
+			TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+		}
+	}
+	EnableWindow(hParent, TRUE);
+	SetForegroundWindow(hParent);
+
+	vg->Halt = true;
+	if (vg->FetchThread != NULL)
+	{
+		WaitThread(vg->FetchThread, INFINITE);
+		ReleaseThread(vg->FetchThread);
+	}
+	if (vg->TestThread != NULL)
+	{
+		WaitThread(vg->TestThread, INFINITE);
+		ReleaseThread(vg->TestThread);
+	}
+
+	cm_vg_current = NULL;
+	Free(vg->Servers);
+	Free(vg);
+}
 
 #endif	// WIN32
 
