@@ -12996,6 +12996,17 @@ static void CmVgUpdateButtons(CM_VG *vg)
 	EnableWindow(vg->hBtnConnect, vg->NumServers >= 1);
 }
 
+
+// Wide ListView helpers (the generic macros map to ANSI in this build)
+static void CmVgLvSetText(HWND hList, int row, int col, wchar_t *text)
+{
+	LVITEMW item;
+	Zero(&item, sizeof(item));
+	item.iSubItem = col;
+	item.pszText = text;
+	SendMessageW(hList, LVM_SETITEMTEXTW, (WPARAM)row, (LPARAM)&item);
+}
+
 // (Re)fill the list view from the server array
 static void CmVgPopulateList(CM_VG *vg)
 {
@@ -13014,21 +13025,21 @@ static void CmVgPopulateList(CM_VG *vg)
 		item.lParam = (LPARAM)i;
 		StrToUni(tmp, sizeof(tmp), s->Country);
 		item.pszText = tmp;
-		ListView_InsertItemW(vg->hList, &item);
+		SendMessageW(vg->hList, LVM_INSERTITEMW, 0, (LPARAM)&item);
 
 		StrToUni(tmp, sizeof(tmp), s->HostName);
-		ListView_SetItemTextW(vg->hList, (int)i, 1, tmp);
+		CmVgLvSetText(vg->hList, (int)i, 1, tmp);
 		StrToUni(tmp, sizeof(tmp), s->IP);
-		ListView_SetItemTextW(vg->hList, (int)i, 2, tmp);
+		CmVgLvSetText(vg->hList, (int)i, 2, tmp);
 		UniFormat(tmp, sizeof(tmp), L"%u", s->SpeedMbps);
-		ListView_SetItemTextW(vg->hList, (int)i, 3, tmp);
+		CmVgLvSetText(vg->hList, (int)i, 3, tmp);
 		UniFormat(tmp, sizeof(tmp), L"%u", s->Ping);
-		ListView_SetItemTextW(vg->hList, (int)i, 4, tmp);
+		CmVgLvSetText(vg->hList, (int)i, 4, tmp);
 		UniFormat(tmp, sizeof(tmp), L"%u", s->Sessions);
-		ListView_SetItemTextW(vg->hList, (int)i, 5, tmp);
+		CmVgLvSetText(vg->hList, (int)i, 5, tmp);
 		UniFormat(tmp, sizeof(tmp), L"%u", s->Score);
-		ListView_SetItemTextW(vg->hList, (int)i, 6, tmp);
-		ListView_SetItemTextW(vg->hList, (int)i, 7, L"");
+		CmVgLvSetText(vg->hList, (int)i, 6, tmp);
+		CmVgLvSetText(vg->hList, (int)i, 7, L"");
 	}
 }
 
@@ -13039,7 +13050,7 @@ static int CmVgFindRow(CM_VG *vg, UINT server_index)
 	Zero(&find, sizeof(find));
 	find.flags = LVFI_PARAM;
 	find.lParam = (LPARAM)server_index;
-	return ListView_FindItemW(vg->hList, -1, &find);
+	return (int)SendMessageW(vg->hList, LVM_FINDITEMW, (WPARAM)-1, (LPARAM)&find);
 }
 
 static void CmVgUpdateTestCell(CM_VG *vg, UINT server_index)
@@ -13064,7 +13075,7 @@ static void CmVgUpdateTestCell(CM_VG *vg, UINT server_index)
 	{
 		UniStrCpy(tmp, sizeof(tmp), L"");
 	}
-	ListView_SetItemTextW(vg->hList, row, 7, tmp);
+	CmVgLvSetText(vg->hList, row, 7, tmp);
 }
 
 static int CALLBACK CmVgSortCompare(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort)
@@ -13141,7 +13152,7 @@ static void CmVgConnectSelected(CM_VG *vg)
 	Zero(&item, sizeof(item));
 	item.mask = LVIF_PARAM;
 	item.iItem = row;
-	ListView_GetItemW(vg->hList, &item);
+	SendMessageW(vg->hList, LVM_GETITEMW, 0, (LPARAM)&item);
 	if ((UINT)item.lParam >= vg->NumServers)
 	{
 		return;
@@ -13254,7 +13265,7 @@ static LRESULT CALLBACK CmVgWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 				col.pszText = columns[i].title;
 				col.cx = columns[i].width;
 				col.iSubItem = (int)i;
-				ListView_InsertColumnW(vg->hList, (int)i, &col);
+				SendMessageW(vg->hList, LVM_INSERTCOLUMNW, (WPARAM)i, (LPARAM)&col);
 			}
 
 			vg->hStatus = CreateWindowExW(0, L"STATIC", L"",
