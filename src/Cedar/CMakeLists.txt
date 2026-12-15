@@ -80,7 +80,7 @@ if(WIN32)
   )
 
   target_include_directories(cedar PRIVATE winpcap)
-  target_link_libraries(cedar PRIVATE comctl32.lib urlmon.lib)
+  target_link_libraries(cedar PRIVATE comctl32.lib urlmon.lib winhttp.lib)
 endif()
 
 if(UNIX)

@@ -33,6 +33,7 @@
 #include "../PenCore/resource.h"
 
 #include <shellapi.h>
+#include <winhttp.h>
 
 // Get the proxy server settings from the registry string of IE
 bool CmGetProxyServerNameAndPortFromIeProxyRegStr(char *name, UINT name_size, UINT *port, char *str, char *server_type)
@@ -12722,6 +12723,7 @@ typedef struct CM_VG
 	THREAD *TestThread;
 	int SortColumn;
 	bool SortDescending;
+	wchar_t FetchError[512];
 } CM_VG;
 
 static CM_VG *cm_vg_current = NULL;
@@ -12827,14 +12829,20 @@ static UINT CmVgParseList(char *body, CM_VG_SERVER **out_servers)
 	return num;
 }
 
-// Fetch the server list over HTTPS (worker thread)
+// Fetch the server list over HTTPS (worker thread).
+// Uses WinHTTP: the previous hand-rolled Mayaqua/OpenSSL fetch could hang
+// forever (socket timeout is infinite) and gave no error reporting, which
+// left the dialog with an empty list and no explanation. WinHTTP handles
+// TLS, chunked encoding and redirects, and every failure is reported.
 static void CmVgFetchThread(THREAD *thread, void *param)
 {
 	CM_VG *vg = (CM_VG *)param;
-	SOCK *sock;
+	HINTERNET hSession = NULL, hConnect = NULL, hRequest = NULL;
 	BUF *buf = NULL;
 	CM_VG_SERVER *servers = NULL;
 	UINT num = 0;
+	DWORD err = 0;
+	wchar_t stage[128];
 	// Validate arguments
 	if (vg == NULL)
 	{
@@ -12842,30 +12850,76 @@ static void CmVgFetchThread(THREAD *thread, void *param)
 	}
 
 	WaitThreadInit(thread);
+	vg->FetchError[0] = 0;
+	UniStrCpy(stage, sizeof(stage), L"opening WinHTTP session");
 
-	sock = ConnectEx("www.vpngate.net", 443, 15000);
-	if (sock != NULL)
+	hSession = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) SoftEther VPN Client Manager",
+		WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+	if (hSession != NULL)
 	{
-		if (StartSSLEx(sock, NULL, NULL, 15000, "www.vpngate.net"))
+		// resolve, connect, send, receive timeouts (ms)
+		WinHttpSetTimeouts(hSession, 15000, 15000, 15000, 30000);
+		UniStrCpy(stage, sizeof(stage), L"connecting to www.vpngate.net");
+		hConnect = WinHttpConnect(hSession, L"www.vpngate.net", INTERNET_DEFAULT_HTTPS_PORT, 0);
+	}
+	if (hConnect != NULL)
+	{
+		UniStrCpy(stage, sizeof(stage), L"opening request");
+		hRequest = WinHttpOpenRequest(hConnect, L"GET", L"/api/iphone/", NULL,
+			WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+	}
+	if (hRequest != NULL)
+	{
+		UniStrCpy(stage, sizeof(stage), L"sending request");
+		if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+			WINHTTP_NO_REQUEST_DATA, 0, 0, 0) == FALSE ||
+			WinHttpReceiveResponse(hRequest, NULL) == FALSE)
 		{
-			char *request =
-				"GET /api/iphone/ HTTP/1.1\r\n"
-				"Host: www.vpngate.net\r\n"
-				"User-Agent: SoftEther VPN Client Manager (VPN Gate list)\r\n"
-				"Connection: close\r\n"
-				"\r\n";
-			if (Send(sock, request, StrLen(request), true) == StrLen(request))
+			err = GetLastError();
+		}
+		else
+		{
+			DWORD status = 0;
+			DWORD status_size = sizeof(status);
+			if (WinHttpQueryHeaders(hRequest,
+				WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+				WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
+				WINHTTP_NO_HEADER_INDEX) && status != 200)
 			{
+				UniFormat(vg->FetchError, sizeof(vg->FetchError),
+					L"www.vpngate.net returned HTTP %u", status);
+			}
+			else
+			{
+				UniStrCpy(stage, sizeof(stage), L"downloading server list");
 				buf = NewBuf();
 				while (vg->Halt == false)
 				{
+					DWORD available = 0, read = 0;
 					UCHAR tmp[8192];
-					UINT r = Recv(sock, tmp, sizeof(tmp), true);
-					if (r == 0)
+					if (WinHttpQueryDataAvailable(hRequest, &available) == FALSE)
+					{
+						err = GetLastError();
+						break;
+					}
+					if (available == 0)
 					{
 						break;
 					}
-					WriteBuf(buf, tmp, r);
+					if (available > sizeof(tmp))
+					{
+						available = sizeof(tmp);
+					}
+					if (WinHttpReadData(hRequest, tmp, available, &read) == FALSE)
+					{
+						err = GetLastError();
+						break;
+					}
+					if (read == 0)
+					{
+						break;
+					}
+					WriteBuf(buf, tmp, read);
 					if (buf->Size > 16 * 1024 * 1024)
 					{
 						break;
@@ -12873,20 +12927,43 @@ static void CmVgFetchThread(THREAD *thread, void *param)
 				}
 			}
 		}
-		Disconnect(sock);
 	}
+	else if (err == 0)
+	{
+		err = GetLastError();
+	}
+
+	if (hRequest != NULL) WinHttpCloseHandle(hRequest);
+	if (hConnect != NULL) WinHttpCloseHandle(hConnect);
+	if (hSession != NULL) WinHttpCloseHandle(hSession);
 
 	if (buf != NULL && buf->Size >= 1)
 	{
-		char *body;
 		WriteBuf(buf, "", 1);
-		body = strstr((char *)buf->Buf, "\r\n\r\n");
-		if (body != NULL)
+		num = CmVgParseList((char *)buf->Buf, &servers);
+		if (num == 0 && vg->FetchError[0] == 0)
 		{
-			body += 4;
-			num = CmVgParseList(body, &servers);
+			UniFormat(vg->FetchError, sizeof(vg->FetchError),
+				L"downloaded %u bytes but no servers could be parsed", buf->Size);
 		}
 		FreeBuf(buf);
+	}
+	else
+	{
+		FreeBuf(buf);
+		if (vg->FetchError[0] == 0)
+		{
+			if (err != 0)
+			{
+				UniFormat(vg->FetchError, sizeof(vg->FetchError),
+					L"%s failed (WinHTTP error %u)", stage, err);
+			}
+			else
+			{
+				UniFormat(vg->FetchError, sizeof(vg->FetchError),
+					L"%s failed (no data received)", stage);
+			}
+		}
 	}
 
 	vg->Fetching = false;
@@ -13404,6 +13481,11 @@ static LRESULT CALLBACK CmVgWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 				UniFormat(tmp, sizeof(tmp),
 					L"%u servers loaded. Press \"Test All Servers\" to connection-test every one of them.",
 					vg->NumServers);
+			}
+			else if (vg->FetchError[0] != 0)
+			{
+				UniFormat(tmp, sizeof(tmp),
+					L"Fetch failed: %s. Press Refresh List to retry.", vg->FetchError);
 			}
 			else
 			{
